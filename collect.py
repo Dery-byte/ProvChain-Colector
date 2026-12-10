@@ -191,7 +191,12 @@ def version_summary(m):
 
 
 def extract(doc, since_ts, seen_recent):
-    """Return (new_release_rows, deletion_rows) for one package document."""
+    """Return (new_release_rows, deletion_rows, all_release_rows) for one package document.
+
+    all_release_rows: one small record for EVERY version published since since_ts,
+    whatever the package's age or size, including versions already removed again
+    (still listed in the "time" field but no longer in "versions"). These records give
+    the complete sibling activity in a scope that the scope features need."""
     name = doc.get("name") or doc.get("_id")
     times = {k: parse_ts(v) for k, v in (doc.get("time") or {}).items()
              if k not in ("created", "modified", "unpublished")}
@@ -202,11 +207,17 @@ def extract(doc, since_ts, seen_recent):
     maintainers = sorted(m.get("name") for m in doc.get("maintainers", []) if m.get("name"))
     repo = doc.get("repository")
     repo = repo.get("url") if isinstance(repo, dict) else repo
-    rows, dels = [], []
+    rows, dels, light = [], [], []
 
     ordered = sorted(times.items(), key=lambda kv: kv[1])
     for i, (v, t) in enumerate(ordered):
-        if t <= since_ts or v not in versions:
+        if t <= since_ts:
+            continue
+        light.append({"name": name, "version": v, "published": t.isoformat(),
+                      "package_created": created.isoformat() if created else None,
+                      "n_prior_versions": i, "live_when_observed": v in versions,
+                      "observed": now().isoformat()})
+        if v not in versions:
             continue
         prior = ordered[:i]
         age_days = (t - created).days if created else None
@@ -238,7 +249,7 @@ def extract(doc, since_ts, seen_recent):
                          "first_recorded": seen_recent[name][v],
                          "package_unpublished": bool(unpublished),
                          "still_in_time_field": v in times})
-    return rows, dels
+    return rows, dels, light
 
 
 def fetch_doc(name):
@@ -271,7 +282,7 @@ def main():
     names |= {n for n in recent if n in deleted_pkgs}
     print(f"{len(names)} changed packages since seq {state['seq']}")
 
-    new_rows, del_rows, errors = [], [], 0
+    new_rows, del_rows, all_rows, errors = [], [], [], 0
     with ThreadPoolExecutor(THREADS) as ex:
         for name, doc in ex.map(lambda n: _safe(fetch_doc, n), names):
             if doc is None:
@@ -285,9 +296,10 @@ def main():
             if doc == "ERROR":
                 errors += 1
                 continue
-            r, d = extract(doc, since_ts, recent)
+            r, d, lt = extract(doc, since_ts, recent)
             new_rows += r
             del_rows += d
+            all_rows += lt
 
     # deduplicate against what we already recorded, update the deletion watch list
     fresh = []
@@ -309,14 +321,17 @@ def main():
         files[f"releases/{day}/{stamp}.jsonl.gz"] = gz_jsonl(fresh)
     if del_rows:
         files[f"deletions/{day}/{stamp}.jsonl.gz"] = gz_jsonl(del_rows)
+    if all_rows:   # may repeat across overlapping runs; deduplicate on (name, version) when analysing
+        files[f"all_releases/{day}/{stamp}.jsonl.gz"] = gz_jsonl(all_rows)
     state = {"seq": last_seq, "last_run": run_start.isoformat(), "recent": recent}
     files["state/state.json.gz"] = gzip.compress(json.dumps(state).encode())
     files[f"runs/{day}/{stamp}.json"] = json.dumps({
         "run_start": run_start.isoformat(), "seq_from": seq_from, "seq_to": last_seq,
         "changed_packages": len(names), "new_releases": len(fresh),
-        "deletions": len(del_rows), "fetch_errors": errors}).encode()
-    store.write(files, f"collector run {stamp}: {len(fresh)} releases, {len(del_rows)} deletions")
-    print(f"Recorded {len(fresh)} releases, {len(del_rows)} deletions, {errors} fetch errors.")
+        "deletions": len(del_rows), "all_releases": len(all_rows), "fetch_errors": errors,
+        "collector_version": 2}).encode()
+    store.write(files, f"collector run {stamp}: {len(fresh)} releases, {len(del_rows)} deletions, {len(all_rows)} all-release records")
+    print(f"Recorded {len(fresh)} releases, {len(del_rows)} deletions, {len(all_rows)} all-release records, {errors} fetch errors.")
 
 
 def _safe(fn, name):
