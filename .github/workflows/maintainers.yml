@@ -1,0 +1,27 @@
+name: provchain-maintainer-crawl
+
+on:
+  schedule:
+    - cron: "23 * * * *"     # hourly until the crawl is complete (then it exits at once)
+  workflow_dispatch: {}
+
+concurrency:
+  group: maintainer-crawl
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Crawl
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO }}
+          BUDGET_MINUTES: "50"
+        run: python crawl_maintainers.py
